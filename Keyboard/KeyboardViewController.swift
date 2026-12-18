@@ -48,12 +48,18 @@ final class KeyboardViewController: UIInputViewController {
         var trailing = ""
     }
     private var undo: Undo?
-    /// The word just entered by swiping, with its trailing space, and the
-    /// decoder's other readings of the same swipe.
+    /// The word just entered by swiping, with the spaces put around it, and
+    /// the decoder's other readings of the same swipe.
     private struct Swiped {
         let id = UUID()
-        var text: String
+        var word: String
+        /// A space put before the word that backspace should take back with it.
+        var lead = ""
+        /// The space put after the word, unless one was already there.
+        var trail = " "
         var alternatives: [String]
+        var text: String { lead + word + trail }
+        func with(_ word: String) -> String { lead + word + trail }
     }
     private var swiped: Swiped?
     private var swipeChoice: Task<Void, Never>?
@@ -515,7 +521,7 @@ final class KeyboardViewController: UIInputViewController {
         if let swiped, before.hasSuffix(swiped.text) {
             // Lead with the other words the swipe could have meant.
             let others = swiped.alternatives.map {
-                Suggestion(text: $0, replace: swiped.text, insert: $0 + " ", kind: .fix, ai: false, auto: false)
+                Suggestion(text: $0, replace: swiped.text, insert: swiped.with($0), kind: .fix, ai: false, auto: false)
             }
             suggestions = others + suggestions.filter { $0.kind != .fix }
         }
@@ -532,6 +538,16 @@ final class KeyboardViewController: UIInputViewController {
         if !new.isEmpty {
             textDocumentProxy.insertText(new)
         }
+    }
+
+    /// How many spaces sit between `text` and the cursor beyond those `text`
+    /// ends with, or nil if `text` isn't just before the cursor.
+    private func extraSpaces(after text: String) -> Int? {
+        let context = before
+        let trailing = context.reversed().prefix { $0 == " " }.count
+        let own = text.reversed().prefix { $0 == " " }.count
+        guard trailing >= own, context.dropLast(trailing - own).hasSuffix(text) else { return nil }
+        return trailing - own
     }
 
     /// Forgets the pending swipe, recording its word as typed if it is still there.
@@ -556,19 +572,28 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
 
+        // In the middle of a sentence a space already follows the cursor, so
+        // the word gets no space of its own after it.
+        let spaced = (textDocumentProxy.documentContextAfterInput ?? "").first?.isWhitespace ?? false
+        var entry = Swiped(word: Self.cased(best, for: shift), trail: spaced ? "" : " ",
+                           alternatives: words.dropFirst().map { Self.cased($0, for: shift) })
         // A swipe is a whole word: finish whatever was being typed first.
         if let last = before.last, !last.isWhitespace, !"([{\"'“‘-/".contains(last) {
             autocorrect()
             undo = nil
-            textDocumentProxy.insertText(" ")
+            if spaced {
+                // Backspace should leave the sentence as it found it.
+                entry.lead = " "
+            } else {
+                textDocumentProxy.insertText(" ")
+            }
         }
         let cased: (String) -> String = { [shift] word in Self.cased(word, for: shift) }
         let context = suggester.engine.suggest(before: before).context
-        let text = cased(best) + " "
-        textDocumentProxy.insertText(text)
-        spaceIsAutomatic = true
-        let entry = Swiped(text: text, alternatives: words.dropFirst().map(cased))
+        textDocumentProxy.insertText(entry.text)
+        spaceIsAutomatic = !spaced
         swiped = entry
+        let swipeID = entry.id
         if swipeReadings.count > 200 { swipeReadings.removeAll() }
         for word in words {
             swipeReadings[word.lowercased()] = words
@@ -588,12 +613,11 @@ final class KeyboardViewController: UIInputViewController {
         refresh(useAI: false)
         swipeChoice = Task { [weak self] in
             let choice = await predictor.choose(from: close, after: context)
-            guard !Task.isCancelled, let self, var current = self.swiped, current.id == entry.id else { return }
+            guard !Task.isCancelled, let self, var current = self.swiped, current.id == swipeID else { return }
             if let choice, choice != best, self.before.hasSuffix(current.text) {
-                let chosen = cased(choice) + " "
-                self.replace(current.text, with: chosen)
+                self.replace(current.text, with: current.with(cased(choice)))
                 current.alternatives = [cased(best)] + current.alternatives.filter { $0 != cased(choice) }
-                current.text = chosen
+                current.word = cased(choice)
                 self.swiped = current
             }
             // Next-word suggestions were held back so the two requests didn't compete.
@@ -679,12 +703,19 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.insertText("\n")
 
         case .backspace:
-            if let pendingUndo, before.hasSuffix(pendingUndo.corrected + pendingUndo.trailing) {
+            let undoExtra = pendingUndo.flatMap { extraSpaces(after: $0.corrected + $0.trailing) }
+            let swipeExtra = pendingSwipe.flatMap { extraSpaces(after: $0.text) }
+            if let extra = undoExtra ?? swipeExtra, extra > 0 {
+                // A stray space after the word goes first; the next press takes the word.
+                textDocumentProxy.deleteBackward()
+                undo = pendingUndo
+                swiped = pendingSwipe
+            } else if let pendingUndo, undoExtra == 0 {
                 // Take back the auto-correction and remember the word is intentional.
                 replace(pendingUndo.corrected + pendingUndo.trailing, with: pendingUndo.original + pendingUndo.trailing)
                 learnWord(pendingUndo.original)
                 suggester.engine.forgetFix(from: pendingUndo.original, to: pendingUndo.corrected)
-            } else if let pendingSwipe, before.hasSuffix(pendingSwipe.text) {
+            } else if let pendingSwipe, swipeExtra == 0 {
                 // One backspace takes back a whole swiped word.
                 replace(pendingSwipe.text, with: "")
             } else {
